@@ -3,211 +3,131 @@ pragma solidity ^0.8.24;
 
 import "forge-std/Test.sol";
 import "../src/SentryGate.sol";
+import "../src/MockIDRX.sol";
+
+// Interface untuk menangkap Error bawaan OpenZeppelin
+interface IERC20Errors {
+    error ERC20InsufficientAllowance(address spender, uint256 allowance, uint256 needed);
+}
 
 contract SentryGateTest is Test {
-    SentryGate gate;
+    SentryGate public gate;
+    MockIDRX public token;
 
-    address owner = address(this);
-    address alice = address(0xA11CE);
-    address bob   = address(0xB0B);
-    address feeRecipient = address(0xFEE);
+    address public owner = address(this);
+    address public alice = address(0xA11CE); 
+    address public bob = address(0xB0B);     
+    address public feeRecipient = address(0x99);
 
-    uint256 subPrice = 0.0001 ether;
-    uint32  subPeriod = 30 days;
-    uint256 packPrice = 0.00005 ether;
-    uint32  packAmount = 5;
+    // Variabel pembantu untuk 6 Desimal
+    uint256 constant DECIMALS = 10**6; 
 
     function setUp() public {
-        gate = new SentryGate(
-            feeRecipient,
-            subPrice,
-            subPeriod,
-            packPrice,
-            packAmount,
-            address(0), // ETH-only
-            0,
-            0
+        // 1. Deploy
+        token = new MockIDRX();
+        gate = new SentryGate(address(token), feeRecipient);
+
+        // 2. Setup Saldo Alice (1 Juta IDRX)
+        // Kita pakai DECIMALS (6)
+        token.mint(alice, 1_000_000 * DECIMALS);
+        
+        // 3. Alice Approve SentryGate
+        vm.prank(alice);
+        token.approve(address(gate), 1_000_000 * DECIMALS);
+    }
+
+    // --- TEST 1: Langganan (Happy Path) ---
+    function testSubscriptionFlow() public {
+        vm.startPrank(alice);
+        
+        // Bayar 50.000 IDRX
+        gate.paySubscription();
+        
+        // Upload
+        gate.addDocument("QmCid123", "Hash123", "EncName123");
+        
+        // Cek Storage
+        SentryGate.Document[] memory docs = gate.getMyDocs();
+        assertEq(docs.length, 1);
+        assertEq(docs[0].cid, "QmCid123");
+
+        vm.stopPrank();
+    }
+
+    // --- TEST 2: Kredit Eceran (Happy Path) ---
+    function testCreditFlow() public {
+        vm.startPrank(alice);
+        
+        // Beli Kredit (10.000 IDRX)
+        gate.buyCredits();
+        
+        (, , uint256 credits) = gate.verifyPayment(alice);
+        assertEq(credits, 5, "Harusnya dapat 5 kredit");
+
+        // Pakai 1 kredit
+        gate.addDocument("QmCidA", "HashA", "EncNameA");
+        
+        (, , credits) = gate.verifyPayment(alice);
+        assertEq(credits, 4, "Harusnya sisa 4 kredit");
+
+        vm.stopPrank();
+    }
+
+    // --- TEST 3: Revert PaymentRequired ---
+    function testRevertAccessDenied() public {
+        vm.startPrank(bob);
+        
+        // Bob tidak punya saldo & tidak bayar
+        // Harapannya: Kena tendang logic x402
+        vm.expectRevert(SentryGate.PaymentRequired.selector);
+        
+        gate.addDocument("QmMaling", "HashMaling", "EncNameMaling");
+        vm.stopPrank();
+    }
+
+    // --- TEST 4: Revert ERC20 Insufficient Allowance ---
+    function testRevertPaymentWithoutAllowance() public {
+        vm.startPrank(bob);
+        
+        // Bob punya saldo, TAPI lupa Approve
+        token.mint(bob, 100_000 * DECIMALS);
+        
+        // Harapannya: Kena error dari Token (bukan dari SentryGate)
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IERC20Errors.ERC20InsufficientAllowance.selector,
+                address(gate),       // Spender
+                0,                   // Allowance saat ini
+                50_000 * DECIMALS    // Yang dibutuhkan (50k)
+            )
         );
 
-        vm.deal(alice, 10 ether);
-        vm.deal(bob, 10 ether);
+        gate.paySubscription();
+        vm.stopPrank();
     }
 
-    function testCannotAddDocumentWithoutSubscriptionOrCredits() public {
-        vm.prank(alice);
-        vm.expectRevert(SentryGate.NotAuthorizedToUpload.selector);
-        gate.addDocument("cid", bytes32("hash"), "name");
+    // --- TEST 5: Revert InvalidCID ---
+    function testRevertEmptyCID() public {
+        vm.startPrank(alice);
+        gate.paySubscription(); 
+
+        // Input CID kosong
+        vm.expectRevert(SentryGate.InvalidCID.selector);
+
+        gate.addDocument("", "Hash", "Name");
+        vm.stopPrank();
     }
     
-    function testRevokeAndUnrevokeDocument() public {
-        // aktifkan akses upload dulu (subscription atau credits)
+    // --- TEST 6: Cek Uang Masuk (Treasury) ---
+    function testFeeTransfer() public {
+        uint256 awal = token.balanceOf(feeRecipient);
+        
         vm.prank(alice);
-        gate.paySubscriptionETH{value: subPrice}(1);
-
-        vm.prank(alice);
-        gate.addDocument("cid1", bytes32("h1"), "n1");
-
-        // revoke
-        vm.prank(alice);
-        gate.revokeDocument(0);
-        assertTrue(gate.isRevoked(alice, 0));
-
-        // unrevoke
-        vm.prank(alice);
-        gate.unrevokeDocument(0);
-        assertFalse(gate.isRevoked(alice, 0));
+        gate.paySubscription(); // 50.000 IDRX
+        
+        uint256 akhir = token.balanceOf(feeRecipient);
+        
+        // Pastikan nambah 50.000 (dengan 6 desimal)
+        assertEq(akhir - awal, 50_000 * DECIMALS);
     }
-
-    function testCannotRevokeInvalidIndex() public {
-        vm.prank(alice);
-        gate.paySubscriptionETH{value: subPrice}(1);
-
-        vm.prank(alice);
-        vm.expectRevert(bytes("INVALID_INDEX"));
-        gate.revokeDocument(0);
-    }
-
-    function testCannotUnrevokeInvalidIndex() public {
-        vm.prank(alice);
-        vm.expectRevert(bytes("INVALID_INDEX"));
-        gate.unrevokeDocument(0);
-    }
-
-    function testSubscriptionEnablesUpload() public {
-        vm.prank(alice);
-        gate.paySubscriptionETH{value: subPrice}(1);
-
-        (bool canUpload, bool subActive,, uint32 credits) = gate.accessStatus(alice);
-        assertTrue(canUpload);
-        assertTrue(subActive);
-        assertEq(credits, 0);
-
-        vm.prank(alice);
-        gate.addDocument("bafy123", bytes32("hash"), "encName");
-
-        assertEq(gate.getDocumentCount(alice), 1);
-    }
-
-    function testCreditsEnableUploadAndDecrementWhenNoSubscription() public {
-        vm.prank(alice);
-        gate.buyCreditsETH{value: packPrice}(1); // 1 pack => 5 credits
-
-        (bool canUpload, bool subActive,, uint32 credits) = gate.accessStatus(alice);
-        assertTrue(canUpload);
-        assertFalse(subActive);
-        assertEq(credits, 5);
-
-        vm.prank(alice);
-        gate.addDocument("cid1", bytes32("h1"), "n1");
-        (, , , credits) = gate.accessStatus(alice);
-        assertEq(credits, 4);
-
-        vm.prank(alice);
-        gate.addDocument("cid2", bytes32("h2"), "n2");
-        (, , , credits) = gate.accessStatus(alice);
-        assertEq(credits, 3);
-
-        assertEq(gate.getDocumentCount(alice), 2);
-    }
-
-    function testCreditsNotDecrementedIfSubscriptionActive() public {
-        vm.prank(alice);
-        gate.buyCreditsETH{value: packPrice}(1); // credits=5
-
-        vm.prank(alice);
-        gate.paySubscriptionETH{value: subPrice}(1); // activate subscription
-
-        vm.prank(alice);
-        gate.addDocument("cid", bytes32("h"), "n");
-
-        (, bool subActive,, uint32 credits) = gate.accessStatus(alice);
-        assertTrue(subActive);
-        assertEq(credits, 5); // should not decrement
-    }
-
-    function testSubscriptionExtendsFromMaxNowOrExpiry() public {
-        vm.prank(alice);
-        gate.paySubscriptionETH{value: subPrice}(1);
-
-        (, , uint256 expiry1,) = gate.accessStatus(alice);
-
-        // pay again immediately -> should extend
-        vm.prank(alice);
-        gate.paySubscriptionETH{value: subPrice}(1);
-
-        (, , uint256 expiry2,) = gate.accessStatus(alice);
-        assertGt(expiry2, expiry1);
-        assertEq(expiry2 - expiry1, subPeriod);
-    }
-
-    function testSubscriptionExpiresThenCreditsStillWork() public {
-        // buy credits
-        vm.prank(alice);
-        gate.buyCreditsETH{value: packPrice}(1); // 5 credits
-
-        // buy subscription
-        vm.prank(alice);
-        gate.paySubscriptionETH{value: subPrice}(1);
-
-        // warp beyond expiry
-        vm.warp(block.timestamp + subPeriod + 1);
-
-        // now subscription inactive, but credits exist => should still upload and decrement
-        vm.prank(alice);
-        gate.addDocument("cid", bytes32("h"), "n");
-
-        (, bool subActive,, uint32 credits) = gate.accessStatus(alice);
-        assertFalse(subActive);
-        assertEq(credits, 4);
-    }
-
-    function testAdminCanUpdatePlans() public {
-        gate.setSubscriptionPlan(0.002 ether, 0, 7 days);
-        gate.setCreditPack(0.001 ether, 0, 10);
-        assertEq(gate.subscriptionPriceWei(), 0.002 ether);
-        assertEq(gate.subscriptionPeriod(), 7 days);
-        assertEq(gate.creditPackPriceWei(), 0.001 ether);
-        assertEq(gate.creditPackAmount(), 10);
-    }
-
-    function testNonOwnerCannotUpdatePlans() public {
-        vm.prank(alice);
-        vm.expectRevert(); // Ownable revert
-        gate.setSubscriptionPlan(1, 0, 1);
-
-        vm.prank(alice);
-        vm.expectRevert();
-        gate.setCreditPack(1, 0, 1);
-    }
-
-    function testEmptyCidReverts() public {
-        vm.prank(alice);
-        gate.paySubscriptionETH{value: subPrice}(1);
-
-        vm.prank(alice);
-        vm.expectRevert(SentryGate.EmptyCID.selector);
-        gate.addDocument("", bytes32("h"), "n");
-    }
-
-    function testFeeRecipientReceivesETHOnPayment() public {
-    uint256 before = feeRecipient.balance;
-
-    vm.prank(alice);
-    gate.paySubscriptionETH{value: subPrice}(1);
-
-    uint256 afterBal = feeRecipient.balance;
-    assertEq(afterBal - before, subPrice);
-    }
-
-    function testWithdrawETHDoesNothingWhenForwarding() public {
-        vm.prank(alice);
-        gate.paySubscriptionETH{value: subPrice}(1);
-
-        uint256 before = feeRecipient.balance;
-        gate.withdrawETH(); // contract balance should be 0
-        uint256 afterBal = feeRecipient.balance;
-
-        assertEq(afterBal, before);
-    }
-
 }
