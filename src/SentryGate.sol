@@ -13,8 +13,7 @@ contract SentryGate is Ownable, ReentrancyGuard {
     uint256 public subPrice;
     uint256 public creditPrice;
 
-    // --- 2. CUSTOM ERRORS (Pengganti String) ---
-    // Lebih hemat gas daripada string "Gagal Bayar..."
+    // --- 2. CUSTOM ERRORS ---
     error PaymentFailed();      // Saat transfer token gagal
     error PaymentRequired();    // Error 402: Belum bayar
     error InvalidCID();         // CID kosong
@@ -39,8 +38,11 @@ contract SentryGate is Ownable, ReentrancyGuard {
         paymentToken = IERC20(_token);
         feeRecipient = _recipient;
     
-        subPrice = 50_000 * 10**6;    
-        creditPrice = 10_000 * 10**6; 
+        // --- UPDATE PENTING: Menggunakan 2 Desimal ---
+        // Karena IDRX kamu sekarang 2 desimal, pengalinya wajib 10**2
+        
+        subPrice = 50_000 * 10**2;     // 50.000 IDRX
+        creditPrice = 10_000 * 10**2;  // 10.000 IDRX
     }
 
     // --- 4. PAYMENT LOGIC ---
@@ -48,10 +50,10 @@ contract SentryGate is Ownable, ReentrancyGuard {
         // Pindahkan Token
         bool success = paymentToken.transferFrom(msg.sender, feeRecipient, subPrice);
         
-        // PENTING: Pakai if(!success) revert Error() lebih hemat gas
+        // Cek sukses/gagal hemat gas
         if (!success) revert PaymentFailed();
 
-        // Update Logic
+        // Update Logic Langganan
         if (subExpiry[msg.sender] < block.timestamp) {
             subExpiry[msg.sender] = block.timestamp + 30 days;
         } else {

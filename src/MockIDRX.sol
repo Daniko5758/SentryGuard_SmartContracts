@@ -5,15 +5,18 @@ import {ERC20} from "openzeppelin-contracts/contracts/token/ERC20/ERC20.sol";
 
 contract MockIDRX is ERC20 {
     constructor() ERC20("Mock IDRX", "IDRX") {
-        _mint(msg.sender, 1_000_000_000 * 10**6); 
+        // Mint 1 Miliar Token (Desimal 2)
+        _mint(msg.sender, 1_000_000_000 * 10**2); 
     }
 
+    // --- UBAH JADI 2 ---
     function decimals() public view virtual override returns (uint8) {
-        return 6;
+        return 2;
     }
 
     function faucet() external {
-        _mint(msg.sender, 1_000_000 * 10**6);
+        // Faucet 1 Juta IDRX
+        _mint(msg.sender, 1_000_000 * 10**2);
     }
 
     function mint(address to, uint256 amount) external {
